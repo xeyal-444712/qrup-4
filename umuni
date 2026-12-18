@@ -2,200 +2,111 @@ from pathlib import Path
 import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.metrics import mean_absolute_error as mae, r2_score as r2
 
 QOVLUQ = Path.cwd()
-GIRIS = QOVLUQ / "qrup4_banklar.csv"
-if not GIRIS.exists():
-    raise FileNotFoundError("qrup4_banklar.csv tapılmadı. CSV faylını kodla eyni qovluğa yükləyin.")
+assert (QOVLUQ / "qrup4_banklar.csv").exists(), "qrup4_banklar.csv tapılmadı. CSV faylını kodla eyni qovluğa yükləyin."
+ham = pd.read_csv(QOVLUQ / "qrup4_banklar.csv")
+for ad, d in [("İlkin ölçü:", ham.shape), ("Sütun tipləri:\n", ham.dtypes), ("Boş xanalar:\n", ham.isna().sum()),
+              ("Təkrar sətirlər:", ham.duplicated().sum()), ("Məhsul tipləri:", ham["mehsul_tipi"].unique()),
+              ("Faiz statistikası:\n", ham["illik_faiz"].describe())]:
+    print(ad, d)
 
-ham = pd.read_csv(GIRIS)
-print("İlkin ölçü:", ham.shape)
-print("Sütun tipləri:\n", ham.dtypes)
-print("Boş xanalar:\n", ham.isna().sum())
-print("Təkrar sətirlər:", ham.duplicated().sum())
-print("Məhsul tipləri:", ham["mehsul_tipi"].unique())
-print("Faiz statistikası:\n", ham["illik_faiz"].describe())
-
-temiz = ham.copy()
-temiz["mehsul_tipi"] = temiz["mehsul_tipi"].astype(str).str.strip().str.capitalize()
-temiz = temiz.drop_duplicates().copy()
-# 50%-dən böyük faiz bu layihədə məntiqsiz göstərici kimi qəbul edilir.
+G = ["bank", "mehsul_tipi"]
+temiz = ham.assign(mehsul_tipi=ham["mehsul_tipi"].astype(str).str.strip().str.capitalize()).drop_duplicates().copy()
 temiz.loc[temiz["illik_faiz"] > 50, "illik_faiz"] = float("nan")
-temiz = temiz.sort_values(["bank", "mehsul_tipi", "muddet_ay"]).reset_index(drop=True)
-# Eyni bank və məhsul daxilində müddətə görə xətti interpolasiya.
-temiz["illik_faiz"] = (temiz.groupby(["bank", "mehsul_tipi"])["illik_faiz"]
-                       .transform(lambda s: s.interpolate(limit_direction="both")))
-# Minimum məbləğ boşdursa eyni bank/məhsul qrupunun medianı ilə doldurulur.
-temiz["min_mebleg"] = (temiz["min_mebleg"].fillna(
-    temiz.groupby(["bank", "mehsul_tipi"])["min_mebleg"].transform("median")))
-if temiz.isna().any().any():
-    raise ValueError("Təmizləmədən sonra boş xana qalıb. Məlumatı yoxlayın.")
-if temiz.duplicated().any():
-    raise ValueError("Təmizləmədən sonra təkrar sətir qalıb.")
-if set(temiz["mehsul_tipi"]) != {"Kredit", "Əmanət"}:
-    raise ValueError("Məhsul tipi gözlənilən dəyərlərlə uyğun deyil.")
+temiz = temiz.sort_values(G + ["muddet_ay"]).reset_index(drop=True)
+temiz["illik_faiz"] = temiz.groupby(G)["illik_faiz"].transform(lambda s: s.interpolate(limit_direction="both"))
+temiz["min_mebleg"] = temiz["min_mebleg"].fillna(temiz.groupby(G)["min_mebleg"].transform("median"))
+assert not temiz.isna().any().any(), "Təmizləmədən sonra boş xana qalıb. Məlumatı yoxlayın."
+assert not temiz.duplicated().any(), "Təmizləmədən sonra təkrar sətir qalıb."
+assert set(temiz["mehsul_tipi"]) == {"Kredit", "Əmanət"}, "Məhsul tipi gözlənilən dəyərlərlə uyğun deyil."
 temiz.to_csv(QOVLUQ / "qrup4_temiz.csv", index=False, encoding="utf-8-sig")
 print("Təmiz ölçü:", temiz.shape)
 print("Məhsul üzrə sətirlər:\n", temiz["mehsul_tipi"].value_counts())
 
-def aylik_odenis(mebleg, illik_faiz, ay):
-    """Annuitet krediti üçün sabit aylıq ödənişi hesablayır."""
-    r = illik_faiz / 100 / 12
-    if r == 0:
-        return mebleg / ay
-    return mebleg * r / (1 - (1 + r) ** (-ay))
-
-def emanet_boyume(mebleg, illik_faiz, ay):
-    """Aylıq kapitallaşma fərziyyəsi ilə əmanətin son məbləğini hesablayır."""
-    r = illik_faiz / 100 / 12
-    for _ in range(ay):
-        mebleg *= (1 + r)
-    return mebleg
-
-def kredit_cedveli(mebleg, ay):
-    uygun = temiz[(temiz["mehsul_tipi"] == "Kredit") &
-                  (temiz["muddet_ay"] == ay) &
-                  (temiz["min_mebleg"] <= mebleg)].copy()
-    uygun["ayliq_odenis"] = uygun["illik_faiz"].apply(lambda f: aylik_odenis(mebleg, f, ay))
-    uygun["artiq_odenis"] = uygun["ayliq_odenis"] * ay - mebleg
-    return uygun.sort_values("artiq_odenis").reset_index(drop=True)
-
-def emanet_cedveli(mebleg, ay):
-    uygun = temiz[(temiz["mehsul_tipi"] == "Əmanət") &
-                  (temiz["muddet_ay"] == ay) &
-                  (temiz["min_mebleg"] <= mebleg)].copy()
-    uygun["son_mebleg"] = uygun["illik_faiz"].apply(lambda f: emanet_boyume(mebleg, f, ay))
-    uygun["qazanc"] = uygun["son_mebleg"] - mebleg
-    return uygun.sort_values("qazanc", ascending=False).reset_index(drop=True)
+def cedvel(mebleg, tip, ay):
+    """Kredit: annuitet aylıq ödənişi və artıq ödəniş. Əmanət: aylıq kapitallaşma ilə son məbləğ və qazanc."""
+    if tip not in ("Kredit", "Əmanət"):
+        raise ValueError("Məhsul tipi 'Kredit' və ya 'Əmanət' olmalıdır.")
+    u = temiz[(temiz["mehsul_tipi"] == tip) & (temiz["muddet_ay"] == ay) & (temiz["min_mebleg"] <= mebleg)].copy()
+    r = u["illik_faiz"] / 1200
+    if tip == "Kredit":
+        u["ayliq_odenis"] = (mebleg * r / (1 - (1 + r) ** -ay)).where(r != 0, mebleg / ay)
+        u["artiq_odenis"] = u["ayliq_odenis"] * ay - mebleg
+        return u.sort_values("artiq_odenis").reset_index(drop=True)
+    u["son_mebleg"] = mebleg * (1 + r) ** ay
+    u["qazanc"] = u["son_mebleg"] - mebleg
+    return u.sort_values("qazanc", ascending=False).reset_index(drop=True)
 
 def tovsiye(mebleg, tip, ay):
-    if tip == "Kredit":
-        cedvel = kredit_cedveli(mebleg, ay)
-    elif tip == "Əmanət":
-        cedvel = emanet_cedveli(mebleg, ay)
-    else:
-        raise ValueError("Məhsul tipi 'Kredit' və ya 'Əmanət' olmalıdır.")
-    return None if cedvel.empty else cedvel.loc[0, "bank"]
+    c = cedvel(mebleg, tip, ay)
+    return None if c.empty else c.loc[0, "bank"]
 
-kredit_24 = kredit_cedveli(5000, 24)
-emanet_12 = emanet_cedveli(3000, 12)
-if kredit_24.empty or emanet_12.empty:
-    raise ValueError("Verilən məbləğ və müddət üçün uyğun bank təklifi tapılmadı.")
-en_kredit = kredit_24.iloc[0]
-en_emanet = emanet_12.iloc[0]
+kredit_24, emanet_12 = cedvel(5000, "Kredit", 24), cedvel(3000, "Əmanət", 12)
+assert not (kredit_24.empty or emanet_12.empty), "Verilən məbləğ və müddət üçün uyğun bank təklifi tapılmadı."
+en_kredit, en_emanet = kredit_24.iloc[0], emanet_12.iloc[0]
 print("\n5000 AZN / 24 ay kredit:\n", kredit_24[["bank", "illik_faiz", "min_mebleg", "ayliq_odenis", "artiq_odenis"]].round(2).to_string(index=False))
 print("\n3000 AZN / 12 ay əmanət:\n", emanet_12[["bank", "illik_faiz", "min_mebleg", "son_mebleg", "qazanc"]].round(2).to_string(index=False))
 print("Tövsiyə funksiyasının nəticələri:", tovsiye(5000, "Kredit", 24), tovsiye(3000, "Əmanət", 12))
 
-renkler = {"Bank A": "#257de0", "Bank B": "#f47230", "Bank C": "#00b894",
-            "Bank D": "#f2a600", "Bank E": "#ee7fac", "Bank F": "#008a17"}
-kredit_faiz = (temiz[temiz["mehsul_tipi"] == "Kredit"]
-               .pivot(index="bank", columns="muddet_ay", values="illik_faiz"))
-emanet_faiz = (temiz[temiz["mehsul_tipi"] == "Əmanət"]
-               .pivot(index="bank", columns="muddet_ay", values="illik_faiz"))
-
-def xett_qrafiki(cedvel, basliq, fayl):
+renkler = {"Bank A": "#257de0", "Bank B": "#f47230", "Bank C": "#00b894", "Bank D": "#f2a600", "Bank E": "#ee7fac", "Bank F": "#008a17"}
+faiz_pivot = lambda tip: temiz[temiz["mehsul_tipi"] == tip].pivot(index="bank", columns="muddet_ay", values="illik_faiz")
+kredit_faiz, emanet_faiz = faiz_pivot("Kredit"), faiz_pivot("Əmanət")
+for i, (c, basliq, fayl) in enumerate([(kredit_faiz, "Kredit faizi müddət üzrə", "qrafik1_kredit.png"),
+                                       (emanet_faiz, "Əmanət faizi müddət üzrə", "qrafik2_emanet.png"),
+                                       (kredit_faiz[24].sort_values(), "24 aylıq kredit faizləri", "qrafik3_kredit_bar.png")]):
     fig, ax = plt.subplots(figsize=(8, 4.5))
-    for bank in cedvel.index:
-        ax.plot(cedvel.columns, cedvel.loc[bank], marker="o", linewidth=2,
-                color=renkler.get(bank), label=bank)
-    ax.set_title(basliq)
-    ax.set_xlabel("Müddət (ay)")
-    ax.set_ylabel("İllik faiz (%)")
-    ax.set_xticks(cedvel.columns)
+    if i < 2:
+        for bank in c.index:
+            ax.plot(c.columns, c.loc[bank], marker="o", linewidth=2, color=renkler.get(bank), label=bank)
+        ax.set(xlabel="Müddət (ay)", xticks=c.columns)
+        ax.legend(title="Bank")
+    else:
+        ax.bar_label(ax.bar(c.index, c.values, color="#257de0", width=0.6), fmt="%.1f%%", padding=3)
+        ax.set_axisbelow(True)
+    ax.set(title=basliq, ylabel="İllik faiz (%)")
     ax.grid(axis="y", alpha=0.3)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(title="Bank")
-    fig.tight_layout()
-    fig.savefig(QOVLUQ / fayl, dpi=150)
-    plt.show()
-    plt.close(fig)
-
-xett_qrafiki(kredit_faiz, "Kredit faizi müddət üzrə", "qrafik1_kredit.png")
-xett_qrafiki(emanet_faiz, "Əmanət faizi müddət üzrə", "qrafik2_emanet.png")
-
-sirali = kredit_faiz[24].sort_values()
-fig, ax = plt.subplots(figsize=(8, 4.5))
-bars = ax.bar(sirali.index, sirali.values, color="#257de0", width=0.6)
-ax.bar_label(bars, fmt="%.1f%%", padding=3)
-ax.set_title("24 aylıq kredit faizləri")
-ax.set_ylabel("İllik faiz (%)")
-ax.grid(axis="y", alpha=0.3)
-ax.set_axisbelow(True)
-ax.spines[["top", "right"]].set_visible(False)
-fig.tight_layout()
-fig.savefig(QOVLUQ / "qrafik3_kredit_bar.png", dpi=150)
-plt.show()
-plt.close(fig)
+    fig.tight_layout(); fig.savefig(QOVLUQ / fayl, dpi=150); plt.show(); plt.close(fig)
 print("Qrafiklər yaradıldı: 3 ədəd.")
 
 def model_qur(tip):
-    d = temiz[temiz["mehsul_tipi"] == tip].copy()
+    d = temiz[temiz["mehsul_tipi"] == tip]
     y = d["illik_faiz"]
-    baza = [y.mean()] * len(y)
-    X1 = d[["muddet_ay"]]
-    m1 = LinearRegression().fit(X1, y)
-    X2 = pd.get_dummies(d[["muddet_ay", "bank"]], columns=["bank"], drop_first=True, dtype=int)
-    m2 = LinearRegression().fit(X2, y)
-    return {
-        "mehsul": tip,
-        "setir_sayi": len(d),
-        "12_ay_elave_muddet_tesiri_bend": float(m1.coef_[0] * 12),
-        "MAE_baza": mean_absolute_error(y, baza),
-        "MAE_yalniz_muddet": mean_absolute_error(y, m1.predict(X1)),
-        "MAE_muddet_ve_bank": mean_absolute_error(y, m2.predict(X2)),
-        "R2_yalniz_muddet": r2_score(y, m1.predict(X1)),
-        "R2_muddet_ve_bank": r2_score(y, m2.predict(X2)),
-    }
+    X = [d[["muddet_ay"]], pd.get_dummies(d[["muddet_ay", "bank"]], columns=["bank"], drop_first=True, dtype=int)]
+    m = [LinearRegression().fit(x, y) for x in X]
+    p = [k.predict(x) for k, x in zip(m, X)]
+    return {"mehsul": tip, "setir_sayi": len(d), "12_ay_elave_muddet_tesiri_bend": float(m[0].coef_[0] * 12),
+            "MAE_baza": mae(y, [y.mean()] * len(y)), "MAE_yalniz_muddet": mae(y, p[0]), "MAE_muddet_ve_bank": mae(y, p[1]),
+            "R2_yalniz_muddet": r2(y, p[0]), "R2_muddet_ve_bank": r2(y, p[1])}
 
 model_netice = pd.DataFrame([model_qur("Kredit"), model_qur("Əmanət")]).set_index("mehsul")
 print("\nModel nəticələri:\n", model_netice.round(3))
 print("Qeyd: hər məhsul üzrə 24 sətirin hamısı modelə daxil edilib; ayrıca test qrupu yoxdur.")
 
-muddet_tesiri = (temiz.groupby(["mehsul_tipi", "muddet_ay"])["illik_faiz"]
-                 .mean().unstack(0).reset_index())
 excel_yolu = QOVLUQ / "Qrup4_hesabat.xlsx"
-vereqler = {
-    "Təmiz məlumat": temiz,
-    "Kredit faizləri": kredit_faiz.reset_index(),
-    "Əmanət faizləri": emanet_faiz.reset_index(),
-    "Kredit 5000 AZN 24 ay": kredit_24.drop(columns=["mehsul_tipi"]),
-    "Əmanət 3000 AZN 12 ay": emanet_12.drop(columns=["mehsul_tipi"]),
-    "Müddətin təsiri": muddet_tesiri,
-    "Model": model_netice.reset_index(),
-}
+vereqler = {"Təmiz məlumat": temiz, "Kredit faizləri": kredit_faiz.reset_index(), "Əmanət faizləri": emanet_faiz.reset_index(),
+            "Kredit 5000 AZN 24 ay": kredit_24.drop(columns=["mehsul_tipi"]), "Əmanət 3000 AZN 12 ay": emanet_12.drop(columns=["mehsul_tipi"]),
+            "Müddətin təsiri": temiz.groupby(["mehsul_tipi", "muddet_ay"])["illik_faiz"].mean().unstack(0).reset_index(),
+            "Model": model_netice.reset_index()}
 with pd.ExcelWriter(excel_yolu, engine="openpyxl") as yaz:
-    for ad, cedvel in vereqler.items():
-        cedvel.round(3).to_excel(yaz, sheet_name=ad, index=False)
+    for ad, c in vereqler.items():
+        c.round(3).to_excel(yaz, sheet_name=ad, index=False)
         ws = yaz.sheets[ad]
         ws.freeze_panes = "A2"
-        for sutun in ws.columns:
-            en = max((len(str(x.value)) for x in sutun if x.value is not None), default=10)
-            ws.column_dimensions[sutun[0].column_letter].width = min(en + 3, 32)
+        for s in ws.columns:
+            ws.column_dimensions[s[0].column_letter].width = min(max((len(str(x.value)) for x in s if x.value is not None), default=10) + 3, 32)
 
 metn = f"""KREDİT VƏ ƏMANƏT MÜQAYİSƏSİ — QRUP 4
-
 1. Məqsəd: 5000 AZN, 24 aylıq kredit və 3000 AZN, 12 aylıq əmanət üçün daha sərfəli bankı müəyyən etmək və müddətin faizə təsirini araşdırmaq.
-
 2. Məlumat: İlkin faylda {len(ham)} sətir və {len(ham.columns)} sütun var idi. Yazılış uyğunsuzluğu düzəldildi, təkrar sətir silindi, 50%-dən böyük faiz dəyəri boş qəbul edilərək eyni bankın qonşu müddətlərinin interpolasiyası ilə dolduruldu. Boş minimum məbləğ eyni bank və məhsul qrupunun medianı ilə tamamlandı. Təmiz məlumatda {len(temiz)} sətir qaldı.
-
 3. Kredit nəticəsi: 5000 AZN, 24 ay üçün ən sərfəli təklif {en_kredit['bank']} bankıdır. İllik faiz {en_kredit['illik_faiz']:.1f}%, aylıq ödəniş {en_kredit['ayliq_odenis']:.2f} AZN, ümumi artıq ödəniş {en_kredit['artiq_odenis']:.2f} AZN-dir.
-
 4. Əmanət nəticəsi: 3000 AZN, 12 ay üçün ən yüksək hesablanmış qazanc {en_emanet['bank']} bankındadır. İllik faiz {en_emanet['illik_faiz']:.1f}%, müddət sonu məbləğ {en_emanet['son_mebleg']:.2f} AZN, qazanc {en_emanet['qazanc']:.2f} AZN-dir.
-
 5. Qrafiklər: Kredit faizi müddət üzrə, əmanət faizi müddət üzrə və 24 aylıq kredit faizlərinin banklar üzrə müqayisəsi üçün 3 qrafik yaradılıb. Qrafiklər banklar arasındakı faiz fərqlərini və müddət üzrə dəyişməni göstərir.
-
 6. Model: Kredit və əmanət üçün ayrıca xətti reqressiya qurulub. Hər məhsul üzrə 24 müşahidənin hamısından istifadə edilib; ayrıca test qrupu olmadığından modelin yeni məlumatlarda proqnoz gücü tam yoxlanılmayıb. Bank dəyişəni əlavə ediləndə modelin uyğunluğu yüksəlir; kiçik məlumat dəsti səbəbindən nəticələr ehtiyatla şərh olunmalıdır.
-
 7. Məhdudiyyətlər və mənbələr: Rəqəmlər uydurmadır və real banklara aid deyil. Bank B-nin 36 aylıq kredit faizi 11.0% kimi interpolasiya edilmiş təxmindir. Kredit hesablaması sadə annuitet düsturuna, əmanət hesablaması isə faizin hər ay kapitallaşmasına əsaslanır; komissiyalar və digər real bank şərtləri nəzərə alınmayıb. Mənbə: “Python ilə Məlumatların Təhlili”, Fəsil 6–9, 11–13, 17, 19, 21; OpenStax, Principles of Finance 2e, bölmə 8.3.
-
 AI istifadəsi: Süni intellekt ilkin kod strukturunun və mətnin hazırlanmasına kömək üçün istifadə olunub. Kod qrup tərəfindən yoxlanmalı, işlədilməli və müdafiədə izah edilməlidir.
 """
 (QOVLUQ / "Qrup4_1_sehifelik_xulase.txt").write_text(metn, encoding="utf-8")
-
-print("\nHAZIRDIR")
-print("Excel:", excel_yolu.name)
-print("Təmiz CSV: qrup4_temiz.csv")
-print("Hesabat: Qrup4_1_sehifelik_xulase.txt")
-print("Tövsiyə:", en_kredit["bank"], "(kredit);", en_emanet["bank"], "(əmanət)")
+print(f"\nHAZIRDIR\nExcel: {excel_yolu.name}\nTəmiz CSV: qrup4_temiz.csv\nHesabat: Qrup4_1_sehifelik_xulase.txt\nTövsiyə: {en_kredit['bank']} (kredit); {en_emanet['bank']} (əmanət)")
