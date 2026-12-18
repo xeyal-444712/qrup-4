@@ -1,49 +1,24 @@
-def aylik_odenis(mebleg, illik_faiz, ay):
-    """Annuitet krediti üçün sabit aylıq ödənişi hesablayır."""
-    r = illik_faiz / 100 / 12
-    if r == 0:
-        return mebleg / ay
-    return mebleg * r / (1 - (1 + r) ** (-ay))
-
-def emanet_boyume(mebleg, illik_faiz, ay):
-    """Aylıq kapitallaşma fərziyyəsi ilə əmanətin son məbləğini hesablayır."""
-    r = illik_faiz / 100 / 12
-    for _ in range(ay):
-        mebleg *= (1 + r)
-    return mebleg
-
-def kredit_cedveli(mebleg, ay):
-    uygun = temiz[(temiz["mehsul_tipi"] == "Kredit") &
-                  (temiz["muddet_ay"] == ay) &
-                  (temiz["min_mebleg"] <= mebleg)].copy()
-    uygun["ayliq_odenis"] = uygun["illik_faiz"].apply(lambda f: aylik_odenis(mebleg, f, ay))
-    uygun["artiq_odenis"] = uygun["ayliq_odenis"] * ay - mebleg
-    return uygun.sort_values("artiq_odenis").reset_index(drop=True)
-
-def emanet_cedveli(mebleg, ay):
-    uygun = temiz[(temiz["mehsul_tipi"] == "Əmanət") &
-                  (temiz["muddet_ay"] == ay) &
-                  (temiz["min_mebleg"] <= mebleg)].copy()
-    uygun["son_mebleg"] = uygun["illik_faiz"].apply(lambda f: emanet_boyume(mebleg, f, ay))
-    uygun["qazanc"] = uygun["son_mebleg"] - mebleg
-    return uygun.sort_values("qazanc", ascending=False).reset_index(drop=True)
+def cedvel(mebleg, tip, ay):
+    """Kredit: annuitet aylıq ödənişi və artıq ödəniş. Əmanət: aylıq kapitallaşma ilə son məbləğ və qazanc."""
+    if tip not in ("Kredit", "Əmanət"):
+        raise ValueError("Məhsul tipi 'Kredit' və ya 'Əmanət' olmalıdır.")
+    u = temiz[(temiz["mehsul_tipi"] == tip) & (temiz["muddet_ay"] == ay) & (temiz["min_mebleg"] <= mebleg)].copy()
+    r = u["illik_faiz"] / 1200
+    if tip == "Kredit":
+        u["ayliq_odenis"] = (mebleg * r / (1 - (1 + r) ** -ay)).where(r != 0, mebleg / ay)
+        u["artiq_odenis"] = u["ayliq_odenis"] * ay - mebleg
+        return u.sort_values("artiq_odenis").reset_index(drop=True)
+    u["son_mebleg"] = mebleg * (1 + r) ** ay
+    u["qazanc"] = u["son_mebleg"] - mebleg
+    return u.sort_values("qazanc", ascending=False).reset_index(drop=True)
 
 def tovsiye(mebleg, tip, ay):
-    if tip == "Kredit":
-        cedvel = kredit_cedveli(mebleg, ay)
-    elif tip == "Əmanət":
-        cedvel = emanet_cedveli(mebleg, ay)
-    else:
-        raise ValueError("Məhsul tipi 'Kredit' və ya 'Əmanət' olmalıdır.")
-    return None if cedvel.empty else cedvel.loc[0, "bank"]
+    c = cedvel(mebleg, tip, ay)
+    return None if c.empty else c.loc[0, "bank"]
 
-# Tələb olunan hesablamalar
-kredit_24 = kredit_cedveli(5000, 24)
-emanet_12 = emanet_cedveli(3000, 12)
-if kredit_24.empty or emanet_12.empty:
-    raise ValueError("Verilən məbləğ və müddət üçün uyğun bank təklifi tapılmadı.")
-en_kredit = kredit_24.iloc[0]
-en_emanet = emanet_12.iloc[0]
+kredit_24, emanet_12 = cedvel(5000, "Kredit", 24), cedvel(3000, "Əmanət", 12)
+assert not (kredit_24.empty or emanet_12.empty), "Verilən məbləğ və müddət üçün uyğun bank təklifi tapılmadı."
+en_kredit, en_emanet = kredit_24.iloc[0], emanet_12.iloc[0]
 print("\n5000 AZN / 24 ay kredit:\n", kredit_24[["bank", "illik_faiz", "min_mebleg", "ayliq_odenis", "artiq_odenis"]].round(2).to_string(index=False))
 print("\n3000 AZN / 12 ay əmanət:\n", emanet_12[["bank", "illik_faiz", "min_mebleg", "son_mebleg", "qazanc"]].round(2).to_string(index=False))
 print("Tövsiyə funksiyasının nəticələri:", tovsiye(5000, "Kredit", 24), tovsiye(3000, "Əmanət", 12))
